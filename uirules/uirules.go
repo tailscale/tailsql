@@ -54,7 +54,7 @@ var FormatJSONText = tailsql.UIRewriteRule{
 	Apply: func(col, s string, _ []string) any {
 		if json.Valid([]byte(s)) {
 			esc := template.HTMLEscapeString(s)
-			return template.HTML(fmt.Sprintf(`<tt>%s</tt>`, esc))
+			return template.HTML(fmt.Sprintf(`<tt class="json">%s</tt>`, esc))
 		}
 		return nil // fail over to the next rule
 	},

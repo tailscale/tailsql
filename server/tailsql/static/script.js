@@ -20,6 +20,7 @@ import { Params, Area, Cycle, Loop } from './sprite.js';
 
     const LOCALSTORAGE_KEY_HISTORY = 'tailsql-history';
     const LOCALSTORAGE_KEY_SAVED   = 'tailsql-saved';
+    const LOCALSTORAGE_KEY_PRETTY_JSON = 'tailsql-pretty-json';
     const MAX_HISTORY_ENTRIES = 20;
 
     const param = new Params(256, 256, 8, 8);
@@ -257,6 +258,41 @@ import { Params, Area, Cycle, Loop } from './sprite.js';
         });
     });
 
+    function setupPrettyJSON() {
+        const checkbox = document.getElementById('pretty-json');
+        if (!checkbox || !output) return;
+        // When used, the FormatJSONText UI rule decorates JSON-shaped
+        // values in the tabular output as <tt class=json>. We will use
+        // this to find such values, and (optionally) apply indentation
+        // when the pretty-json toggle is enabled.
+        const cells = output.querySelectorAll('tt.json');
+
+        function apply() {
+            for (const tt of cells) {
+                // save original (raw, un-formatted) values so they can be put back later
+                if (tt.dataset.raw === undefined) tt.dataset.raw = tt.textContent;
+                const raw = tt.dataset.raw;
+                let value;
+                try { value = JSON.parse(raw); } catch { continue; }
+                if (checkbox.checked && value !== null && typeof value === 'object') {
+                    const pre = document.createElement('pre');
+                    pre.textContent = JSON.stringify(value, null, 2);
+                    tt.replaceChildren(pre);
+                } else {
+                    tt.textContent = raw;
+                }
+            }
+        }
+
+        checkbox.checked = localStorage.getItem(LOCALSTORAGE_KEY_PRETTY_JSON) === 'true';
+        apply();
+        checkbox.addEventListener('change', () => {
+            localStorage.setItem(LOCALSTORAGE_KEY_PRETTY_JSON, checkbox.checked);
+            apply();
+        });
+    }
+
+    setupPrettyJSON();
     recordHistory();
     renderHistory();
     renderSavedQueries();

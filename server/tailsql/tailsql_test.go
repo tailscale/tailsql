@@ -286,7 +286,7 @@ func TestServer(t *testing.T) {
 			`<a href="https://dashboard.stripe.com/invoices/in_1f4k31nv0Ic3Num83r"`,
 			`<a href="https://dashboard.stripe.com/subscriptions/sub_fAk34sH3l1anDMn0tgNatKT"`,
 			// JSON text should be escaped and teletyped.
-			`<tt>{&#34;json&#34;:true}</tt>`,
+			`<tt class="json">{&#34;json&#34;:true}</tt>`,
 			// SQL should be formatted verbatim.
 			`<code><pre>CREATE TABLE misc (x);</pre></code>`,
 			// Go documentation should link to godoc.org.
