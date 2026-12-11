@@ -38,11 +38,11 @@ func TestRules(t *testing.T) {
 		{uirules.FormatSQLSource, "it is easier to create than destroy", false, nil},
 
 		{uirules.FormatJSONText, "invalid null", false, nil},
-		{uirules.FormatJSONText, "[null]", true, template.HTML(`<tt>[null]</tt>`)},
+		{uirules.FormatJSONText, "[null]", true, template.HTML(`<tt class="json">[null]</tt>`)},
 		{uirules.FormatJSONText, `{"incomplete":`, false, nil},
 		{uirules.FormatJSONText, "unrelated", false, nil},
 		{uirules.FormatJSONText, `{"x":"&"}`, true,
-			template.HTML(`<tt>{&#34;x&#34;:&#34;&amp;&#34;}</tt>`)},
+			template.HTML(`<tt class="json">{&#34;x&#34;:&#34;&amp;&#34;}</tt>`)},
 
 		{uirules.LinkURLText, "unrelated", false, nil},
 		{uirules.LinkURLText, "s3://non-http.src", false, nil},

@@ -56,6 +56,7 @@
     <span>Query time: {{.Elapsed}}</span>
     <span>{{.NumRows}} rows{{if .More}} fetched (additional rows not loaded){{else}} total{{end}}</span>{{if .Trunc}}
     <span>(display truncated to {{len .Rows}} rows)</span>{{end}}
+    <span><label><input type="checkbox" id="pretty-json" /> Pretty-print JSON</label></span>
   </div>
 <table>
 <tr>{{range .Columns}}
