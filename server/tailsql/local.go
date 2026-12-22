@@ -55,8 +55,8 @@ func newLocalState(url string) (*localState, error) {
 	urlRO := url + "?mode=ro"
 
 	// Open separate copies of the database for writing query logs vs. serving
-	// queries to the UI.
-	rw, err := openAndPing("sqlite", url)
+	// queries to the UI. The rw connection is not restricted.
+	rw, err := openAndPing(sqliteDriver, url)
 	if err != nil {
 		return nil, err
 	}
@@ -65,7 +65,7 @@ func newLocalState(url string) (*localState, error) {
 		return nil, fmt.Errorf("initializing schema: %w", err)
 	}
 
-	ro, err := openAndPing("sqlite", urlRO)
+	ro, err := openQuerySource(sqliteDriver, urlRO)
 	if err != nil {
 		rw.Close()
 		return nil, err
