@@ -10,9 +10,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/klauspost/compress/zstd"
@@ -212,7 +212,12 @@ func errorCode(err error) int {
 	return http.StatusInternalServerError
 }
 
-// checkQuerySyntax reports whether query is safe to send to the database.
+// checkQuerySyntax reports an error if query contains a statement that must
+// not be sent to the database. The scanner in sqlTokens fails closed, so a
+// query whose lexical structure cannot be determined is also rejected.
+//
+// This is defense in depth: SQLite connections serving user queries also
+// reject these statements at the engine level (see openQuerySource).
 //
 // A read-only SQLite database will correctly report errors for operations that
 // modify the database or its schema if it is opened read-only. However, the
@@ -229,22 +234,87 @@ func checkQuerySyntax(query string) error {
 	return nil
 }
 
-// sqlRE is a very approximate lexical matcher for SQL tokens.
-var sqlRE = regexp.MustCompile(`(?m)\w+|('([^\']|'')*')|("([^\"]|"")*")|(--.*(\n|$))|\S+`)
-
-// sqlTokens performs a lightweight and approximate lexical analysis of query
-// as an SQL input. It discards string literals and comments, and returns the
-// remaining "tokens" normalized to uppercase.
+// sqlTokens performs a lightweight lexical analysis of query as an SQL input.
+// It discards string literals, quoted identifiers, and comments, and returns the
+// remaining tokens normalized to uppercase.
+//
+// The scanner fails closed: an unterminated comment or quote does not discard
+// the rest of the input, so it cannot hide a forbidden statement.
 func sqlTokens(query string) []string {
 	var tok []string
-	ms := sqlRE.FindAllStringSubmatch(query, -1)
-	for _, m := range ms {
-		if strings.HasPrefix(m[0], "--") ||
-			strings.HasPrefix(m[0], "'") ||
-			strings.HasPrefix(m[0], `"`) {
-			continue
+	for rest := query; len(rest) > 0; {
+		c, width := utf8.DecodeRuneInString(rest)
+		switch {
+		case unicode.IsSpace(c):
+			rest = rest[width:]
+
+		case strings.HasPrefix(rest, "--"): // line comment
+			if i := strings.IndexByte(rest, '\n'); i >= 0 {
+				rest = rest[i+1:]
+			} else {
+				rest = ""
+			}
+
+		case strings.HasPrefix(rest, "/*"): // block comment
+			if i := strings.Index(rest[2:], "*/"); i >= 0 {
+				rest = rest[i+4:]
+			} else {
+				rest = rest[2:] // unterminated: keep scanning
+			}
+
+		case c == '\'' || c == '"' || c == '`': // string or quoted identifier
+			if _, tail, ok := cutQuoted(rest, byte(c)); ok {
+				rest = tail
+			} else {
+				rest = rest[width:] // unterminated: keep scanning
+			}
+
+		case c == '[': // bracketed identifier, ended by the next ']'
+			// No escape exists, so ']]' ends it early, yielding extra tokens.
+			if i := strings.IndexByte(rest[width:], ']'); i >= 0 {
+				rest = rest[i+width+1:]
+			} else {
+				rest = rest[width:] // unterminated: keep scanning
+			}
+
+		case isIdentChar(c):
+			i := width
+			for i < len(rest) {
+				d, dw := utf8.DecodeRuneInString(rest[i:])
+				if !isIdentChar(d) {
+					break
+				}
+				i += dw
+			}
+			tok = append(tok, strings.ToUpper(rest[:i]))
+			rest = rest[i:]
+
+		default:
+			tok = append(tok, strings.ToUpper(rest[:width]))
+			rest = rest[width:]
 		}
-		tok = append(tok, strings.ToUpper(m[0]))
 	}
 	return tok
+}
+
+// cutQuoted reports whether s begins with a complete string delimited by q,
+// in which case it also returns the remainder of s after the string.
+// A doubled q inside the string stands for a literal q.
+func cutQuoted(s string, q byte) (_, rest string, ok bool) {
+	for i := 1; i < len(s); i++ {
+		if s[i] != q {
+			continue
+		}
+		if i+1 < len(s) && s[i+1] == q { // escaped quote
+			i++
+			continue
+		}
+		return s[:i+1], s[i+1:], true
+	}
+	return "", "", false
+}
+
+// isIdentChar reports whether c may appear in an SQL word.
+func isIdentChar(c rune) bool {
+	return c == '_' || unicode.IsLetter(c) || unicode.IsDigit(c)
 }

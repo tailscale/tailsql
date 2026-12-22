@@ -20,9 +20,48 @@ import (
 
 	"github.com/tailscale/hujson"
 	"github.com/tailscale/setec/client/setec"
+	"modernc.org/sqlite"
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/types/logger"
 )
+
+// sqliteDriver is the database/sql name of the SQLite driver.
+const sqliteDriver = "sqlite"
+
+// sqliteRestrictParam is a SQLite URI parameter marking a connection as serving
+// user queries. The connection hook keys off it to apply the restrictions, so
+// other SQLite connections (such as the query log) are unaffected.
+const sqliteRestrictParam = "_tailsql_restrict=1"
+
+// init installs a connection hook on the SQLite driver that makes connections
+// opened by openQuerySource read-only and denies ATTACH, DETACH, and PRAGMA on
+// them. Read-only mode is set here rather than via a DSN parameter because the
+// driver honors the first _query_only value, so one already in the connection
+// string would win.
+func init() {
+	sqlite.RegisterConnectionHook(func(conn sqlite.ExecQuerierContext, dsn string) error {
+		if !strings.Contains(dsn, sqliteRestrictParam) {
+			return nil // not a user-query connection
+		}
+
+		// query_only blocks writes and VACUUM, which have no authorizer action
+		if _, err := conn.ExecContext(context.Background(), "PRAGMA query_only = 1", nil); err != nil {
+			return fmt.Errorf("set query_only: %w", err)
+		}
+
+		reg, ok := conn.(sqlite.AuthorizerRegisterer)
+		if !ok {
+			return errors.New("sqlite driver does not support an authorizer")
+		}
+		return reg.RegisterAuthorizer(func(action sqlite.AuthorizerActionCode, _, _, _, _ string) sqlite.AuthorizerReturnCode {
+			switch action {
+			case sqlite.AuthAttach, sqlite.AuthDetach, sqlite.AuthPragma:
+				return sqlite.AuthorizerDeny
+			}
+			return sqlite.AuthorizerOK
+		})
+	})
+}
 
 // Options describes settings for a Server.
 //
@@ -143,7 +182,7 @@ func (o Options) openSources(ctx context.Context, store *setec.Store) ([]*setec.
 			// We actually only maintain a single value, that is updated in-place.
 			h := &dbHandle{src: spec.Source, label: spec.Label, named: spec.Named}
 			u, err := setec.NewUpdater(ctx, store, spec.Secret, func(secret []byte) (*dbHandle, error) {
-				db, err := openAndPing(spec.Driver, string(secret))
+				db, err := openQuerySource(spec.Driver, string(secret))
 				if err != nil {
 					return nil, err
 				}
@@ -182,7 +221,7 @@ func (o Options) openSources(ctx context.Context, store *setec.Store) ([]*setec.
 		}
 
 		// Open and ping the database to ensure it is approximately usable.
-		db, err := openAndPing(spec.Driver, connString)
+		db, err := openQuerySource(spec.Driver, connString)
 		if err != nil {
 			return nil, err
 		}
@@ -197,6 +236,8 @@ func (o Options) openSources(ctx context.Context, store *setec.Store) ([]*setec.
 	return srcs, nil
 }
 
+// openAndPing opens a database with the named driver and connection string, and
+// pings it to confirm it is usable.
 func openAndPing(driver, connString string) (*sql.DB, error) {
 	db, err := sql.Open(driver, connString)
 	if err != nil {
@@ -206,6 +247,26 @@ func openAndPing(driver, connString string) (*sql.DB, error) {
 		return nil, fmt.Errorf("ping %s: %w", driver, err)
 	}
 	return db, nil
+}
+
+// openQuerySource opens a database that serves user queries. SQLite sources are
+// limited to read-only queries (which excludes VACUUM), with no ATTACH, DETACH,
+// or PRAGMA.
+func openQuerySource(driver, connString string) (*sql.DB, error) {
+	if driver == sqliteDriver {
+		connString = restrictSQLite(connString)
+	}
+	return openAndPing(driver, connString)
+}
+
+// restrictSQLite returns connString with the restriction marker appended.
+// connString may carry existing parameters.
+func restrictSQLite(connString string) string {
+	sep := "?"
+	if strings.Contains(connString, "?") {
+		sep = "&"
+	}
+	return connString + sep + sqliteRestrictParam
 }
 
 // CheckSources validates the sources of o. If this succeeds, it also returns a

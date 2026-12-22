@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -46,6 +47,28 @@ func TestCheckQuerySyntax(t *testing.T) {
         attach -- blah blah
           database "bad" -- you can't see me
         as demon_spawn;`, false},
+
+		// Block comments must not hide a statement, and an unterminated
+		// comment or quote must not discard the rest of the input.
+		{`/* " */ ATTACH DATABASE 'file:x.db' AS x /* " */`, false},
+		{`/* ' */ VACUUM INTO '/tmp/x' /* ' */`, false},
+		{`SELECT 1 /* hidden " */ ; attach database 'x' as y; -- " */`, false},
+		{`/* unterminated vacuum into 'x'`, false},
+		{`SELECT "unterminated ; ATTACH DATABASE 'x' AS y`, false},
+		{"select `unterminated ; attach database 'x' as y", false},
+
+		// Block comments are otherwise fine.
+		{`select 1 /* attach database not really */`, true},
+		{`/* vacuum */ select 1`, true},
+
+		// A quote inside a bracketed identifier must not hide a statement.
+		{`SELECT [a'b]; ATTACH DATABASE 'x' AS y`, false},
+		{`SELECT [a"b]; DETACH DATABASE y`, false},
+		{"SELECT [a`b]; VACUUM INTO '/tmp/x'", false},
+		{`SELECT [unterminated ; ATTACH DATABASE 'x' AS y`, false},
+
+		// Bracketed identifiers are otherwise fine.
+		{`SELECT [attach database], [vacuum] FROM t`, true},
 	}
 	for _, tc := range tests {
 		err := checkQuerySyntax(tc.query)
@@ -53,6 +76,112 @@ func TestCheckQuerySyntax(t *testing.T) {
 			t.Errorf("Query %q: unexpected error: %v", tc.query, err)
 		} else if !tc.ok && err == nil {
 			t.Errorf("Query %q: unexpectedly passed", tc.query)
+		}
+	}
+}
+
+// TestOpenQuerySource checks the engine-level restrictions on SQLite
+// connections opened for user queries.
+func TestOpenQuerySource(t *testing.T) {
+	dbURL, rw := mustOpenSQLite(t)
+
+	tests := []struct {
+		name  string
+		query string
+		ok    bool
+	}{
+		{"select", "SELECT * FROM users", true},
+		{"attach", "ATTACH DATABASE '/dev/null' AS x", false},
+		{"detach", "ATTACH DATABASE '/dev/null' AS x; DETACH DATABASE x", false},
+		{"insert", "INSERT INTO misc VALUES ('nope')", false},
+		{"vacuum", "VACUUM", false},
+		{"vacuum_into", "VACUUM INTO '" + filepath.Join(t.TempDir(), "out.db") + "'", false},
+		{"create_temp", "CREATE TEMP TABLE t (x)", false},
+		{"pragma_write", "PRAGMA journal_mode = OFF", false},
+		{"pragma_read", "PRAGMA table_info(users)", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := openQuerySource(sqliteDriver, dbURL)
+			if err != nil {
+				t.Fatalf("openQuerySource: %v", err)
+			}
+			t.Cleanup(func() { db.Close() })
+
+			_, err = db.Exec(tc.query)
+			if tc.ok && err != nil {
+				t.Errorf("query %q: unexpected error: %v", tc.query, err)
+			} else if !tc.ok && err == nil {
+				t.Errorf("query %q: unexpectedly succeeded", tc.query)
+			}
+		})
+	}
+
+	// The restriction must win over a _query_only value already in the DSN.
+	db, err := openQuerySource(sqliteDriver, dbURL+"?_query_only=0")
+	if err != nil {
+		t.Fatalf("openQuerySource: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if _, err := db.Exec("INSERT INTO misc VALUES ('nope')"); err == nil {
+		t.Errorf("write with _query_only=0 in DSN: unexpectedly succeeded")
+	}
+
+	// The unrestricted connection used for the query log must still write.
+	if _, err := rw.Exec("INSERT INTO misc VALUES ('logged')"); err != nil {
+		t.Errorf("unrestricted write: unexpected error: %v", err)
+	}
+}
+
+// mustOpenSQLite creates a test SQLite database and returns its URL along
+// with an unrestricted read-write handle.
+func mustOpenSQLite(t *testing.T) (url string, _ *sql.DB) {
+	t.Helper()
+	url = "file:" + filepath.Join(t.TempDir(), "test.db")
+	db, err := openAndPing(sqliteDriver, url)
+	if err != nil {
+		t.Fatalf("Open database: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if _, err := db.Exec(`CREATE TABLE users (name TEXT);
+		CREATE TABLE misc (x);
+		INSERT INTO users VALUES ('alice')`); err != nil {
+		t.Fatalf("Initialize database: %v", err)
+	}
+	return url, db
+}
+
+// TestLocalState checks that the read-only handle of a local state database
+// serves queries and rejects everything openQuerySource forbids.
+func TestLocalState(t *testing.T) {
+	st, err := newLocalState(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("newLocalState: %v", err)
+	}
+	t.Cleanup(func() {
+		st.ro.Close()
+		st.rw.Close()
+	})
+
+	ctx := t.Context()
+	if err := st.LogQuery(ctx, "alice", Query{Source: "db", Query: "select 1"}, 0); err != nil {
+		t.Fatalf("LogQuery: %v", err)
+	}
+	rows, err := st.Query(ctx, "SELECT * FROM query_log")
+	if err != nil {
+		t.Errorf("query query_log: unexpected error: %v", err)
+	} else {
+		rows.Close()
+	}
+
+	for _, query := range []string{
+		"INSERT INTO raw_query_log (author) VALUES ('nope')",
+		"ATTACH ':memory:' AS x",
+		"VACUUM INTO '" + filepath.Join(t.TempDir(), "out.db") + "'",
+		"PRAGMA journal_mode = DELETE",
+	} {
+		if _, err := st.Query(ctx, query); err == nil {
+			t.Errorf("query %q: unexpectedly succeeded", query)
 		}
 	}
 }
